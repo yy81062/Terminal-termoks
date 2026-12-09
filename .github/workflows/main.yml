@@ -1,0 +1,378 @@
+name: Zip'ten Derle (açmadan)
+
+# KULLANIM
+# 1) Bu dosyayı depoda şu yola kaydedin:  .github/workflows/zip-derle.yml
+# 2) Proje zip dosyasını (örn. termux-modern-tr.zip) deponun ana klasörüne yükleyin. Zip'i açmanıza gerek yok.
+# 3) Yükleme (push) otomatik derlemeyi başlatır. Elle başlatmak için: Actions > "Zip'ten Derle" > Run workflow.
+#    Birden fazla zip varsa en yenisi kullanılır; isterseniz zip yolunu girdi olarak verebilirsiniz.
+# Çıktılar: Actions > çalıştırma > Artifacts, ve (yayın açıksa) Releases bölümü.
+# İsteğe bağlı sırlar (Settings > Secrets > Actions): KEYSTORE_BASE64, KEY_ALIAS, KEYSTORE_PASSWORD  (kendi anahtarınızla imza için)
+
+on:
+  push:
+    paths:
+      - '*.zip'
+      - '.github/workflows/zip-derle.yml'
+  workflow_dispatch:
+    inputs:
+      zip_yolu:
+        description: 'Zip dosyasının depodaki yolu (boş bırakırsanız en yeni .zip kullanılır)'
+        required: false
+        default: ''
+      yayinla:
+        description: 'Derleme sonunda GitHub Releases bölümüne yayınla'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zip-derle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  hazirla:
+    name: Zip'i aç ve sürümleri tara
+    runs-on: ubuntu-latest
+    outputs:
+      surum: ${{ steps.ac.outputs.surum }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zip'i bul, aç, proje kökünü belirle
+        id: ac
+        env:
+          GIRDI_ZIP: ${{ inputs.zip_yolu }}
+        run: |
+          set -e
+          ZIP="$GIRDI_ZIP"
+          if [ -z "$ZIP" ]; then
+            ZIP="$(ls -t ./*.zip 2>/dev/null | head -1 || true)"
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::Zip dosyası bulunamadı. Proje zip dosyasını deponun ana klasörüne yükleyin veya 'zip_yolu' girdisini doldurun."
+            exit 1
+          fi
+          echo "Kullanılan zip: $ZIP ($(du -h "$ZIP" | cut -f1))"
+          rm -rf ham proje
+          mkdir ham
+          unzip -q "$ZIP" -d ham
+          # Proje kökü: settings.gradle dosyasını içeren klasör
+          KOK="$(find ham -maxdepth 4 -name settings.gradle -printf '%h\n' | head -1)"
+          if [ -z "$KOK" ]; then
+            echo "::error::Zip içinde settings.gradle bulunamadı; bu bir Termux/Android Gradle projesi gibi görünmüyor."
+            exit 1
+          fi
+          mv "$KOK" proje
+          chmod +x proje/gradlew proje/scripts/*.py 2>/dev/null || true
+          # Hata onarımında dosyaları sabit sürüme döndürebilmek için temiz bir git geçmişi oluştur
+          cd proje
+          git init -q
+          git add -A
+          git -c user.email=ci@example.com -c user.name=ci commit -qm "zip'ten açılan temel durum"
+          SURUM="$(grep -m 1 -E '\s+versionName "' app/build.gradle | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "surum=${SURUM:-0.0.0}" >> "$GITHUB_OUTPUT"
+          echo "Proje kökü: $KOK  -> sürüm ${SURUM:-bilinmiyor}"
+
+      - name: En yüksek kararlı sürümleri sorgula (GitHub, PyPI, Termux deposu)
+        working-directory: proje
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f scripts/surum_tara.py ]; then python3 scripts/surum_tara.py; else echo "surum_tara.py yok, atlandı"; fi
+
+      - name: Depo adını uygulamaya göm (hazır gem paketleri için)
+        working-directory: proje
+        run: |
+          mkdir -p app/src/main/assets/modern/etc
+          echo "$GITHUB_REPOSITORY" > app/src/main/assets/modern/etc/termux-ui-depo
+
+      - name: Açılmış projeyi paketle
+        run: tar -cf proje.tar proje
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proje
+          path: proje.tar
+          retention-days: 3
+
+  # ---------------------------------------------------------------------------------------------
+  apk:
+    name: APK (${{ matrix.package_variant }})
+    needs: hazirla
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package_variant: [ apt-android-7, apt-android-5 ]
+    defaults:
+      run:
+        working-directory: proje
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: proje
+          path: .
+        # varsayılan çalışma klasörü proje olduğu için çıkarma işlemi aşağıda üst klasörde yapılır
+      - name: Projeyi aç
+        working-directory: .
+        run: tar -xf proje.tar
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'   # Gradle 7.2 + Android Gradle Plugin 4.2 için uyumlu sürüm
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-zip-${{ matrix.package_variant }}-${{ needs.hazirla.outputs.surum }}-${{ github.run_number }}
+          restore-keys: gradle-zip-${{ matrix.package_variant }}-
+
+      - name: Bootstrap ve bağımlılıkları en yenisine yükselt (olmazsa sabit sürüme dönülür)
+        run: |
+          [ -f scripts/bootstrap_yamala.py ] && python3 scripts/bootstrap_yamala.py || true
+          [ -f scripts/bagimlilik_guncelle.py ] && python3 scripts/bagimlilik_guncelle.py || true
+
+      - name: Derle (hata toleranslı, en fazla 3 deneme)
+        shell: bash {0}
+        env:
+          PACKAGE_VARIANT: ${{ matrix.package_variant }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SURUM: ${{ needs.hazirla.outputs.surum }}
+        run: |
+          SHORT="${GITHUB_SHA:0:7}"
+          export TERMUX_APP_VERSION_NAME="${SURUM}+${SHORT}"
+          export TERMUX_APK_VERSION_TAG="v${SURUM}+${SHORT}-${PACKAGE_VARIANT}-github"
+          export TERMUX_PACKAGE_VARIANT="$PACKAGE_VARIANT"
+          TASKS="assembleDebug"
+          if [ -n "$KEYSTORE_BASE64" ]; then TASKS="assembleDebug assembleRelease"; fi
+          GRADLE_ARGS="--stacktrace"
+          OK=0
+          for ATTEMPT in 1 2 3; do
+            echo "::group::Derleme denemesi $ATTEMPT ($TASKS)"
+            ./gradlew $GRADLE_ARGS $TASKS 2>&1 | tee "build-$ATTEMPT.log"
+            RC=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$RC" -eq 0 ]; then OK=1; break; fi
+            echo "::warning::Deneme $ATTEMPT başarısız; günlük çözümleniyor"
+            ACTS="CLEAN"
+            if [ -f scripts/derleme_onar.py ]; then ACTS="$(python3 scripts/derleme_onar.py "build-$ATTEMPT.log" "$ATTEMPT")"; fi
+            for A in $ACTS; do
+              echo "Onarım eylemi: $A"
+              case "$A" in
+                TEMIZLE_ONBELLEK) rm -rf ~/.gradle/caches/transforms-* ~/.gradle/caches/jars-* 2>/dev/null ;;
+                BAGIMLILIK_SABIT) git checkout -- termux-shared/build.gradle terminal-view/build.gradle terminal-emulator/build.gradle app/build.gradle 2>/dev/null
+                                  [ -f scripts/bootstrap_yamala.py ] && python3 scripts/bootstrap_yamala.py ;;
+                BOOTSTRAP_SABIT)  git checkout -- app/build.gradle; rm -f app/src/main/cpp/bootstrap-*.zip ;;
+                BAGIMLILIK_YENILE) GRADLE_ARGS="$GRADLE_ARGS --refresh-dependencies" ;;
+                BELLEK_ARTIR)     GRADLE_ARGS="$GRADLE_ARGS -Dorg.gradle.jvmargs=-Xmx5g" ;;
+                DAEMON_KAPAT)     ./gradlew --stop >/dev/null 2>&1 ;;
+                CLEAN)            ./gradlew clean >/dev/null 2>&1 ;;
+              esac
+            done
+          done
+          if [ "$OK" -ne 1 ]; then echo "::error::Derleme 3 denemede de başarısız oldu; derleme günlüklerini indirip inceleyin"; exit 1; fi
+
+      - name: APK imzala ve doğrula
+        shell: bash {0}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p cikti
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          ZIPALIGN="$(ls -d "$ANDROID_HOME"/build-tools/*/zipalign | sort -V | tail -1)"
+          for f in app/build/outputs/apk/debug/*.apk; do
+            "$APKSIGNER" verify "$f" && cp "$f" "cikti/$(basename "${f%.apk}")-testanahtari.apk"
+          done
+          if [ -n "$KEYSTORE_BASE64" ] && ls app/build/outputs/apk/release/*.apk >/dev/null 2>&1; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+            for f in app/build/outputs/apk/release/*.apk; do
+              out="cikti/$(basename "${f%.apk}")-imzali.apk"
+              "$ZIPALIGN" -f -p 4 "$f" "$out.tmp"
+              "$APKSIGNER" sign --ks release.jks --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEYSTORE_PASSWORD "$out.tmp"
+              mv "$out.tmp" "$out"; "$APKSIGNER" verify "$out"
+            done
+            rm -f release.jks
+          else
+            echo "::notice::KEYSTORE_BASE64 sırrı yok: yalnızca test anahtarıyla imzalı APK yayınlanacak."
+          fi
+          (cd cikti && sha256sum *.apk > "sha256sums-${{ matrix.package_variant }}.txt")
+          ls -la cikti
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.package_variant }}
+          path: proje/cikti/*
+          if-no-files-found: error
+
+      - name: Derleme günlükleri (başarısızlıkta)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: derleme-gunlukleri-${{ matrix.package_variant }}
+          path: proje/build-*.log
+
+  # ---------------------------------------------------------------------------------------------
+  bootstrap:
+    name: Bootstrap paketi (${{ matrix.arch }})
+    needs: hazirla
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ aarch64, arm, x86_64, i686 ]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: proje
+          path: .
+      - name: Projeyi aç, en yeni bootstrap'i indir, arayüz araçlarını ekle
+        run: |
+          tar -xf proje.tar
+          cd proje
+          [ -f scripts/bootstrap_yamala.py ] && python3 scripts/bootstrap_yamala.py || true
+          VERSION="$(python3 - <<'PY'
+          import re
+          s = open('app/build.gradle', encoding='utf-8').read()
+          m = re.search(r'packageVariant == "apt-android-7"\) \{\s*def version\s*=\s*"([^"]+)"', s)
+          print(m.group(1))
+          PY
+          )"
+          URL="https://github.com/termux/termux-packages/releases/download/bootstrap-${VERSION}%2Bapt-android-7/bootstrap-${{ matrix.arch }}.zip"
+          echo "İndiriliyor: $URL"
+          curl -fL --retry 4 --retry-delay 5 -o bootstrap-orijinal.zip "$URL"
+          mkdir -p cikti
+          python3 scripts/bootstrap_paketle.py bootstrap-orijinal.zip "cikti/bootstrap-${{ matrix.arch }}-termux-ui.zip"
+          (cd cikti && sha256sum *.zip > "sha256sums-bootstrap-${{ matrix.arch }}.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bootstrap-${{ matrix.arch }}
+          path: proje/cikti/*
+
+  # ---------------------------------------------------------------------------------------------
+  # Aşağıdaki üç iş denemelidir: başarısız olurlarsa yayın engellenmez.
+  api_uygulamasi:
+    name: Termux:API uygulaması (deneme)
+    needs: hazirla
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Termux:API'nin son sürümünü derle (aynı imza gerekir)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$(gh api repos/termux/termux-api/releases/latest --jq .tag_name)"
+          git clone --depth 1 --branch "$TAG" https://github.com/termux/termux-api.git api
+          cd api && ./gradlew assembleDebug
+          mkdir -p ../cikti
+          for f in app/build/outputs/apk/debug/*.apk; do cp "$f" "../cikti/termux-api_${TAG}_$(basename "$f")"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termux-api
+          path: cikti/*
+
+  x11_uygulamasi:
+    name: Termux:X11 (deneme)
+    needs: hazirla
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Termux:X11 son APK'yı indir
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p cikti && cd cikti
+          gh release download --repo termux/termux-x11 --pattern 'app-arm64-v8a-debug.apk' --output termux-x11-arm64-v8a.apk || \
+          gh release download nightly --repo termux/termux-x11 --pattern 'app-arm64-v8a-debug.apk' --output termux-x11-arm64-v8a.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termux-x11
+          path: cikti/*
+
+  gemler:
+    name: Hazır gem paketleri (aarch64, deneme)
+    needs: hazirla
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    steps:
+      - name: Termux ortamında Nokogiri ve benzeri gem'leri derle
+        run: |
+          mkdir -p cikti
+          docker run --rm -v "$PWD/cikti:/cikti" termux/termux-docker:aarch64 bash -c '
+            pkg update -y && pkg upgrade -y &&
+            pkg install -y ruby clang make cmake pkg-config binutils libffi openssl zlib libxml2 libxslt libiconv libyaml libsqlite libpq libgmp &&
+            export GEM_HOME=/gem-home NOKOGIRI_USE_SYSTEM_LIBRARIES=1 &&
+            gem install bundler --no-document &&
+            for g in nokogiri ffi racc bigdecimal nio4r sqlite3 pg; do gem install $g --no-document -- --use-system-libraries 2>/dev/null || gem install $g --no-document || true; done &&
+            cd /gem-home && tar cf - . | (cd /cikti && mkdir -p gh && cd gh && tar xf -)'
+          cd cikti/gh && zip -qr ../gemler-aarch64.zip . && cd .. && rm -rf gh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gemler
+          path: cikti/gemler-aarch64.zip
+          if-no-files-found: ignore
+
+  tekerlekler:
+    name: Python tekerlekleri (aarch64, deneme)
+    needs: hazirla
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    steps:
+      - name: Termux ortamında tekerlek derle
+        run: |
+          mkdir -p cikti
+          docker run --rm -v "$PWD/cikti:/cikti" termux/termux-docker:aarch64 bash -c '
+            pkg update -y && pkg install -y python python-pip clang cmake ninja pkg-config rust make binutils libffi openssl libsodium libopus ffmpeg &&
+            pip install --upgrade pip setuptools wheel &&
+            pip wheel --wheel-dir /cikti tgcrypto pyrogram telethon yt-dlp py-tgcalls ntgcalls || true'
+          cd cikti && (zip -qr tekerlekler-aarch64.zip *.whl && rm -f *.whl) || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tekerlekler
+          path: cikti/*
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------------------------
+  yayin:
+    name: GitHub Releases'e yayınla
+    needs: [ hazirla, apk, bootstrap, api_uygulamasi, x11_uygulamasi, gemler, tekerlekler ]
+    if: >-
+      always() && !cancelled() &&
+      needs.apk.result == 'success' && needs.bootstrap.result == 'success' &&
+      (github.event_name == 'push' || inputs.yayinla)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: yayin
+          merge-multiple: true
+      - name: Yayına hazırlık
+        run: |
+          rm -f yayin/proje.tar
+          echo "TAG=v${{ needs.hazirla.outputs.surum }}-derleme.${{ github.run_number }}" >> "$GITHUB_ENV"
+          {
+            echo "Zip'ten otomatik derleme (${GITHUB_SHA:0:7})."
+            echo
+            echo "APK dosyaları: -imzali.apk (kendi anahtarınızla) veya -testanahtari.apk (test anahtarıyla imzalı)."
+            echo "Termux:API ve Termux:X11 uygulamalarını da kurun; aynı anahtarla imzalı olmaları gerekir."
+          } > not.md
+          ls -la yayin
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Termux Modern ${{ env.TAG }}
+          body_path: not.md
+          files: |
+            yayin/*
+          fail_on_unmatched_files: false
